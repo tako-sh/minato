@@ -1,0 +1,225 @@
+//! HTTP/1 proxy with streaming request/response bodies and WebSocket upgrades.
+use super::Routes;
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use std::{convert::Infallible, io, net::Ipv4Addr, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_rustls::{LazyConfigAcceptor, rustls::server::Acceptor};
+
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+
+fn reply(code: StatusCode) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .body(
+            Full::new(Bytes::from(code.canonical_reason().unwrap_or("")))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
+}
+
+fn strip(headers: &mut hyper::HeaderMap, upgrade: bool) {
+    let names: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_owned())
+        .collect();
+    for name in names {
+        if !(upgrade && name.eq_ignore_ascii_case("upgrade")) && !name.eq_ignore_ascii_case("host")
+        {
+            headers.remove(&name);
+        }
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+    ] {
+        headers.remove(name);
+    }
+    if upgrade {
+        headers.insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("upgrade"),
+        );
+    } else {
+        headers.remove(header::UPGRADE);
+    }
+}
+
+async fn forward(
+    mut req: Request<Incoming>,
+    port: u16,
+    secure: bool,
+) -> anyhow::Result<Response<Body>> {
+    let upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
+    let headers = req.headers_mut();
+    strip(headers, upgrade);
+    for name in [
+        "forwarded",
+        "x-forwarded-host",
+        "x-forwarded-for",
+        "x-forwarded-port",
+        "x-real-ip",
+    ] {
+        headers.remove(name);
+    }
+    headers.insert(
+        "x-forwarded-proto",
+        header::HeaderValue::from_static(if secure { "https" } else { "http" }),
+    );
+    let upstream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await??;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    let mut res = sender.send_request(req).await?;
+    let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switching {
+        let Some(incoming) = client_upgrade else {
+            return Ok(reply(StatusCode::BAD_GATEWAY));
+        };
+        let outgoing = hyper::upgrade::on(&mut res);
+        tokio::spawn(async move {
+            if let Ok((a, b)) = tokio::try_join!(incoming, outgoing) {
+                let _ =
+                    tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
+            }
+        });
+    }
+    strip(res.headers_mut(), switching);
+    Ok(res.map(|body| body.boxed_unsync()))
+}
+
+async fn route(req: Request<Incoming>, routes: &Routes, sni: Option<&str>) -> Response<Body> {
+    if req.method() == hyper::Method::CONNECT
+        || req.uri().authority().is_some()
+        || req.headers().get_all(header::HOST).iter().count() != 1
+    {
+        return reply(StatusCode::BAD_REQUEST);
+    }
+    let Some(authority) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.parse::<hyper::http::uri::Authority>().ok())
+    else {
+        return reply(StatusCode::BAD_REQUEST);
+    };
+    let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
+    let name = match (
+        sni,
+        host.strip_suffix(".test"),
+        host.strip_suffix(".localhost"),
+    ) {
+        (None, _, Some(n)) => n,
+        (None, Some(n), _) if routes.redirect.is_some() => n,
+        (Some(s), Some(n), _) if s == host => n,
+        _ => return reply(StatusCode::MISDIRECTED_REQUEST),
+    };
+    let Some(port) = routes.map.read().unwrap().get(name).map(|r| r.target) else {
+        return reply(StatusCode::MISDIRECTED_REQUEST);
+    };
+    if sni.is_none()
+        && host.ends_with(".test")
+        && let Some(https) = routes.redirect
+    {
+        let suffix = if https == 443 {
+            String::new()
+        } else {
+            format!(":{https}")
+        };
+        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        return Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .header(header::LOCATION, format!("https://{host}{suffix}{path}"))
+            .body(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+    }
+    forward(req, port, sni.is_some())
+        .await
+        .unwrap_or_else(|_| reply(StatusCode::BAD_GATEWAY))
+}
+
+async fn http(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    routes: Routes,
+    sni: Option<String>,
+) {
+    let service =
+        service_fn(|req| async { Ok::<_, Infallible>(route(req, &routes, sni.as_deref()).await) });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(20))
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+async fn tls(stream: TcpStream, routes: Routes) -> anyhow::Result<()> {
+    let (stream, name) = timeout(Duration::from_secs(10), async {
+        let hello = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
+        let host = hello
+            .client_hello()
+            .server_name()
+            .ok_or_else(|| io::Error::other("missing SNI"))?
+            .to_ascii_lowercase();
+        let config = host
+            .strip_suffix(".test")
+            .and_then(|n| routes.map.read().unwrap().get(n)?.tls.clone())
+            .ok_or_else(|| io::Error::other("unregistered host"))?;
+        Ok::<_, io::Error>((hello.into_stream(config).await?, host))
+    })
+    .await??;
+    http(stream, routes, Some(name)).await;
+    Ok(())
+}
+
+pub(super) async fn listen(
+    listener: &TcpListener,
+    routes: &Routes,
+    secure: bool,
+) -> io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let routes = routes.clone();
+        tokio::spawn(async move {
+            if secure {
+                let _ = tls(stream, routes).await;
+            } else {
+                http(stream, routes, None).await;
+            }
+        });
+    }
+}

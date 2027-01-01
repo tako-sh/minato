@@ -1,0 +1,39 @@
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Builtins.pkl"
+
+local rustInputs = List(
+  "*.rs", "Cargo.toml", "Cargo.lock",
+  ".cargo/**", "mise.toml", "hk.pkl"
+)
+
+steps {
+  ["case-conflicts"] = Builtins.check_case_conflict
+  ["merge-conflicts"] = Builtins.check_merge_conflict
+  ["private-keys"] = Builtins.detect_private_key
+  ["rustfmt"] {
+    glob = rustInputs
+    check = "mise run fmt-check"
+  }
+  ["clippy"] {
+    glob = rustInputs
+    depends = "rustfmt"
+    check = "mise run clippy"
+  }
+  ["rust-tests"] {
+    glob = rustInputs
+    depends = "clippy"
+    check = "mise run test"
+  }
+}
+
+hooks {
+  ["commit-msg"] {
+    steps {
+      ["conventional-commit"] = Builtins.check_conventional_commit
+    }
+  }
+  ["pre-commit"] {
+    fix = false
+    stash = "git"
+  }
+}
