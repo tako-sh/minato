@@ -1,6 +1,6 @@
 //! Local development certificate authority.
 //! Only the public certificate belongs in a trust store.
-use crate::{private_dir, validate_label};
+use crate::{Domain, private_dir, validate_label};
 use anyhow::{Context, Result, ensure};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
@@ -19,21 +19,21 @@ use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 /// An issuer restricted to one development zone. Private keys never travel over the control socket.
 pub struct Authority {
     cert: String,
-    zone: &'static str,
+    zone: String,
     issuer: Issuer<'static, KeyPair>,
 }
 
 impl Authority {
     /// Create the CA only if both files are absent. Never replace an existing trust identity.
-    pub fn load_or_create(dir: &Path, product: &str) -> Result<Self> {
-        Self::load(dir, product, "test")
+    pub fn load_or_create(dir: &Path, product: &str, zone: &Domain) -> Result<Self> {
+        Self::load(dir, product, zone.as_str())
     }
 
     pub(crate) fn lan(dir: &Path, product: &str) -> Result<Self> {
         Self::load(dir, product, "local")
     }
 
-    fn load(dir: &Path, product: &str, zone: &'static str) -> Result<Self> {
+    fn load(dir: &Path, product: &str, zone: &str) -> Result<Self> {
         validate_label(product)?;
         private_dir(dir)?;
         let lock = fs::File::open(dir)?;
@@ -90,12 +90,7 @@ impl Authority {
         );
         let cert = fs::read_to_string(cert_path)?;
         let key = KeyPair::from_pem(&fs::read_to_string(key_path)?)?;
-        let (rest, pem) = x509_parser::pem::parse_x509_pem(cert.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid CA certificate"))?;
-        ensure!(
-            rest.iter().all(u8::is_ascii_whitespace),
-            "expected one certificate"
-        );
+        let pem = Self::check_zone(&cert, zone)?;
         let parsed = pem.parse_x509()?;
         ensure!(
             parsed.public_key().raw == key.subject_public_key_info()
@@ -113,7 +108,32 @@ impl Authority {
             "CA belongs to another product"
         );
         let issuer = Issuer::from_ca_cert_pem(&cert, key)?;
-        Ok(Self { cert, issuer, zone })
+        Ok(Self {
+            cert,
+            issuer,
+            zone: zone.into(),
+        })
+    }
+
+    // A state directory belongs to its original trust identity. Changing
+    // the DNS suffix must never silently reuse or replace the trusted CA.
+    pub(crate) fn check_zone(cert: &str, zone: &str) -> Result<x509_parser::pem::Pem> {
+        use x509_parser::extensions::GeneralName;
+        let (rest, pem) = x509_parser::pem::parse_x509_pem(cert.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid CA certificate"))?;
+        ensure!(
+            rest.iter().all(u8::is_ascii_whitespace),
+            "expected one certificate"
+        );
+        let parsed = pem.parse_x509()?;
+        let names = parsed
+            .name_constraints()?
+            .and_then(|c| c.value.permitted_subtrees.as_deref());
+        ensure!(
+            matches!(names, Some([name]) if name.base == GeneralName::DNSName(zone)),
+            "CA belongs to a different DNS zone, use a separate state directory"
+        );
+        Ok(pem)
     }
 
     pub fn certificate_pem(&self) -> &str {
@@ -122,8 +142,9 @@ impl Authority {
 
     /// Issue a single exact-name TLS identity in this CA's zone.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        ensure!(host.len() <= 253, "hostname too long");
         crate::validate_name(
-            host.strip_suffix(self.zone)
+            host.strip_suffix(self.zone.as_str())
                 .and_then(|s| s.strip_suffix('.'))
                 .context("host outside this CA's zone")?,
         )?;
@@ -156,7 +177,7 @@ mod tests {
     fn private_ca_is_reused_and_never_replaced_on_corruption() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("authority");
-        let load = || Authority::load_or_create(&dir, "example-dev");
+        let load = || Authority::load_or_create(&dir, "example-dev", &Domain::default());
         let ca = load().unwrap();
         assert_eq!(
             fs::metadata(dir.join("ca.key"))
@@ -168,7 +189,12 @@ mod tests {
         );
         assert_eq!(ca.certificate_pem(), load().unwrap().certificate_pem());
         assert!(ca.server_config("example.org").is_err());
-        assert!(Authority::load_or_create(&dir, "other").is_err());
+        assert!(Authority::load_or_create(&dir, "other", &Domain::default()).is_err());
+        assert!(
+            Authority::load_or_create(&dir, "example-dev", &Domain::new("dev.example").unwrap())
+                .is_err()
+        );
+        assert_eq!(ca.certificate_pem(), load().unwrap().certificate_pem());
         fs::write(dir.join("ca.key"), "broken").unwrap();
         assert!(load().is_err());
         assert_eq!(fs::read_to_string(dir.join("ca.key")).unwrap(), "broken");

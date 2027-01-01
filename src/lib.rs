@@ -1,4 +1,4 @@
-//! Local development domains and optional LAN sharing. See [Gateway], [Client] and [Lan].
+//! Local development domains via [Gateway], LAN sharing via [Lan], and tunnel routing via [SplitDns].
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,13 +18,17 @@ use tokio_rustls::rustls::ServerConfig;
 mod ca;
 mod control;
 mod dns;
+mod domain;
 mod lan;
 mod proxy;
 pub mod setup;
+mod split;
 
 pub use control::Client;
-pub use dns::serve_test_dns;
+pub use dns::{serve_dns, serve_test_dns};
+pub use domain::Domain;
 pub use lan::{Certificate, Lan, Mdns, certificate_qr};
+pub use split::SplitDns;
 
 fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -67,7 +71,9 @@ pub struct Config {
     pub http_port: u16,
     /// Allow trusted local processes to manage routes via [Client].
     pub control_socket: bool,
-    /// Optional loopback .test HTTPS and DNS listeners, independent of LAN mode.
+    /// Local HTTPS and DNS suffix. Defaults to `.test`.
+    pub domain: Domain,
+    /// Optional loopback HTTPS and DNS listeners, independent of LAN mode.
     pub https: Option<Https>,
     /// Enables separate .local listeners for explicitly shared routes.
     pub lan: Option<Lan>,
@@ -88,6 +94,7 @@ impl Config {
             product: product.into(),
             directory: directory.into(),
             http_port: 8080,
+            domain: Domain::default(),
             control_socket: false,
             https: None,
             lan: None,
@@ -115,6 +122,7 @@ struct Entry {
 type Workers = Mutex<JoinSet<()>>;
 
 struct State {
+    domain: Domain,
     ca: Option<ca::Authority>,
     lan: Option<lan::Publisher>,
     redirect: Option<u16>,
@@ -159,7 +167,7 @@ impl Routes {
         let tls = state
             .ca
             .as_ref()
-            .map(|ca| ca.server_config(&format!("{name}.test")))
+            .map(|ca| ca.server_config(&format!("{name}.{}", state.domain.as_str())))
             .transpose()?;
         map.insert(
             name,
@@ -249,6 +257,7 @@ impl Gateway {
     /// Bind listeners and prepare any configured certificate authorities.
     pub async fn bind(config: Config) -> Result<Self> {
         validate_label(&config.product)?;
+        config.domain.validate_gateway()?;
         let lock = if config.control_socket || config.https.is_some() || config.lan.is_some() {
             private_dir(&config.directory)?;
             let lock = fs::File::open(&config.directory)?;
@@ -271,6 +280,7 @@ impl Gateway {
             ca = Some(ca::Authority::load_or_create(
                 &config.directory.join("ca"),
                 &config.product,
+                &config.domain,
             )?);
             redirect = Some(tls.public_port);
             Some((https, dns, tls.address))
@@ -306,6 +316,7 @@ impl Gateway {
             control,
             lan,
             state: Arc::new(State {
+                domain: config.domain,
                 listeners,
                 lan: publisher,
                 map: Default::default(),
@@ -363,7 +374,7 @@ impl Gateway {
             };
             tokio::select! {
                 result=proxy::listen(listener,&routes,Endpoint::Https)=>result,
-                result=serve_test_dns(dns,*ip)=>result
+                result=serve_dns(dns,*ip,&self.state.domain)=>result
             }
         };
         tokio::select! {

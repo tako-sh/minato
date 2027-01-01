@@ -18,8 +18,8 @@ systemctl is-active --quiet systemd-resolved || { echo 'Requires systemd-resolve
 for file in "$crt" "$service" "$dns"; do
     [ ! -e "$file" ] || { echo "$file already exists" >&2; exit 1; }
 done
-if grep -qsE '^Domains=.*~test([[:space:]]|$)' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf; then
-    echo '.test already configured' >&2; exit 1
+if grep -qsE '^Domains=.*~@PATTERN@([[:space:]]|$)' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf; then
+    echo '.@DOMAIN@ already configured' >&2; exit 1
 fi
 mkdir -p /etc/systemd/resolved.conf.d /usr/local/share/ca-certificates
 umask 022
@@ -41,7 +41,7 @@ UNIT
 cat > "$dns" <<'DNS'
 [Resolve]
 DNS=127.0.0.1:@DNS@
-Domains=~test
+Domains=~@DOMAIN@
 DNS
 systemctl daemon-reload
 systemctl enable --now "$unit"

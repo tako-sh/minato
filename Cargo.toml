@@ -1,8 +1,8 @@
 [package]
 name = "minato"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-description = "Local development domains, HTTPS and opt-in mDNS sharing"
+description = "Local development domains, HTTPS, mDNS sharing and split DNS for tunnels"
 license = "MIT"
 repository = "https://github.com/tako-sh/minato"
 
@@ -23,6 +23,9 @@ time = "0.3"
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 x509-parser = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -14,12 +14,12 @@ if [ @ACTION@ = remove ]; then
     done
     ifconfig lo0 -alias @IP@ || true
     security remove-trusted-cert -d "$crt"
-    if grep -q "^# $label$" /etc/resolver/test; then rm -f /etc/resolver/test; fi
+    if grep -Fxq "# $label" /etc/resolver/@DOMAIN@; then rm -f /etc/resolver/@DOMAIN@; fi
     rm -f "$boot" "$dir/80.plist" "$dir/443.plist" "$crt"
     rmdir "$dir"
     exit
 fi
-for file in /etc/resolver/test "$dir" "$boot"; do
+for file in /etc/resolver/@DOMAIN@ "$dir" "$boot"; do
     [ ! -e "$file" ] || { echo "$file already exists" >&2; exit 1; }
 done
 if ifconfig lo0 | grep -Fq 'inet @IP@ '; then echo 'Loopback alias in use' >&2; exit 1; fi
@@ -51,6 +51,6 @@ cat > "$boot" <<PLIST
 /bin/launchctl bootstrap system '$dir/443.plist'</string></array>
 </dict></plist>
 PLIST
-printf '# %s\nnameserver 127.0.0.1\nport @DNS@\n' "$label" >/etc/resolver/test
+printf '# %s\nnameserver 127.0.0.1\nport @DNS@\n' "$label" >/etc/resolver/@DOMAIN@
 launchctl bootstrap system "$boot"
 security add-trusted-cert -d -r trustRoot -p ssl -k "$keychain" "$crt"

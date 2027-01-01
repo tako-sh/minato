@@ -1,6 +1,6 @@
 //! Opt-in OS integration. Elevate only a fixed installation plan and send
 //! the public certificate over stdin. No user-controlled paths run as root.
-use crate::{Config, Https, ca::Authority, private_dir};
+use crate::{Config, Domain, Https, ca::Authority, private_dir};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -17,7 +17,20 @@ const HTTP: u16 = 47832;
 impl Config {
     /// Use the loopback ports and DNS address managed by [Action].
     /// This changes only the configuration in memory.
-    pub fn with_test_domains(mut self) -> Self {
+    pub fn with_test_domains(self) -> Self {
+        self.with_local_https(Domain::default())
+    }
+
+    /// Configure loopback HTTPS and DNS for a suffix you control.
+    /// Call [Action::apply] separately to change host settings.
+    pub fn with_domain(self, suffix: &str) -> Result<Self> {
+        let domain = Domain::new(suffix)?;
+        domain.validate_gateway()?;
+        Ok(self.with_local_https(domain))
+    }
+
+    fn with_local_https(mut self, domain: Domain) -> Self {
+        self.domain = domain;
         self.http_port = HTTP;
         self.https = Some(Https {
             port: TLS,
@@ -29,7 +42,7 @@ impl Config {
     }
 }
 
-/// Explicit system integration for trusted .test domains on ports 80 and 443.
+/// Explicit system integration for trusted development domains on ports 80 and 443.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Install,
@@ -41,6 +54,7 @@ impl Action {
     pub fn script(self, config: &Config) -> Result<String> {
         plan(
             &config.product,
+            &config.domain,
             self == Self::Remove,
             cfg!(target_os = "macos"),
         )
@@ -49,9 +63,11 @@ impl Action {
     fn certificate(self, config: &Config) -> Result<String> {
         let dir = config.directory.join("ca");
         match self {
-            Self::Install => Ok(Authority::load_or_create(&dir, &config.product)?
-                .certificate_pem()
-                .to_owned()),
+            Self::Install => Ok(
+                Authority::load_or_create(&dir, &config.product, &config.domain)?
+                    .certificate_pem()
+                    .to_owned(),
+            ),
             Self::Remove => {
                 // The OS script compares the entire public certificate with the
                 // installed copy. Expiry and loss of the signing key are irrelevant.
@@ -60,7 +76,9 @@ impl Action {
                     dir.symlink_metadata()?.is_dir() && path.symlink_metadata()?.is_file(),
                     "invalid CA certificate path"
                 );
-                fs::read_to_string(path).context("cannot read local CA certificate")
+                let cert = fs::read_to_string(path).context("cannot read local CA certificate")?;
+                Authority::check_zone(&cert, config.domain.as_str())?;
+                Ok(cert)
             }
         }
     }
@@ -85,8 +103,9 @@ impl Action {
     }
 }
 
-fn plan(product: &str, remove: bool, mac: bool) -> Result<String> {
+fn plan(product: &str, domain: &Domain, remove: bool, mac: bool) -> Result<String> {
     crate::validate_label(product)?;
+    domain.validate_gateway()?;
     let template = if mac {
         include_str!("macos.sh")
     } else {
@@ -94,6 +113,8 @@ fn plan(product: &str, remove: bool, mac: bool) -> Result<String> {
     };
     Ok(template
         .replace("@PRODUCT@", product)
+        .replace("@DOMAIN@", domain.as_str())
+        .replace("@PATTERN@", &domain.as_str().replace('.', "[.]"))
         .replace("@ACTION@", if remove { "remove" } else { "install" })
         .replace("@IP@", &DEV_IP.to_string())
         .replace("@DNS@", &DNS.to_string())
@@ -125,8 +146,20 @@ mod tests {
     fn installation_plans_are_product_specific_and_shell_valid() {
         for mac in [true, false] {
             for remove in [true, false] {
-                let s = plan("custom-dev", remove, mac).unwrap();
+                let s = plan(
+                    "custom-dev",
+                    &Domain::new("site.example").unwrap(),
+                    remove,
+                    mac,
+                )
+                .unwrap();
                 assert!(s.contains("custom-dev"));
+                if mac {
+                    assert!(s.contains("/etc/resolver/site.example"));
+                } else if !remove {
+                    assert!(s.contains("Domains=~site.example"));
+                    assert!(s.contains("~site[.]example"));
+                }
                 if remove {
                     assert!(s.contains("cmp -s - \"$crt\""));
                 }
@@ -140,6 +173,6 @@ mod tests {
                 );
             }
         }
-        assert!(plan("a;bad", false, true).is_err());
+        assert!(plan("a;bad", &Domain::default(), false, true).is_err());
     }
 }

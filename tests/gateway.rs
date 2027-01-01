@@ -119,8 +119,15 @@ async fn shared_gateway_registration_is_live_and_rejects_conflicts() {
 
 #[tokio::test]
 async fn https_uses_local_trust_redirects_only_registered_hosts_and_checks_sni() {
+    for suffix in ["test", "tools.example"] {
+        check_https_zone(suffix).await;
+    }
+}
+
+async fn check_https_zone(suffix: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut config = local(tmp.path());
+    let mut config = local(tmp.path()).with_domain(suffix).unwrap();
+    config.http_port = 0;
     config.https = Some(Https {
         address: Ipv4Addr::LOCALHOST,
         dns_port: 0,
@@ -134,20 +141,29 @@ async fn https_uses_local_trust_redirects_only_registered_hosts_and_checks_sni()
     assert!(!config.socket().exists());
     gateway.routes().add("shop", backend().await).unwrap();
     let serve = tokio::spawn(gateway.serve());
-    let reply = get(http, "shop.test").await;
+    let registered = format!("shop.{suffix}");
+    let reply = get(http, &registered).await;
     assert!(
-        reply.contains("308") && reply.contains("https://shop.test/path?a=1"),
+        reply.contains("308") && reply.contains(&format!("https://{registered}/path?a=1")),
         "{reply}"
     );
-    assert!(get(http, "missing.test").await.contains("421"));
+    assert!(
+        get(http, &format!("missing.{suffix}"))
+            .await
+            .contains("421")
+    );
+    assert!(get(http, "shop.other.example").await.contains("421"));
+    if suffix != "test" {
+        assert!(get(http, "shop.test").await.contains("421"));
+    }
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket
-        .send_to(
-            b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x04shop\x04test\0\0\x01\0\x01",
-            dns,
-        )
-        .await
-        .unwrap();
+    let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in registered.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    socket.send_to(&query, dns).await.unwrap();
     let mut buf = [0; 512];
     let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
         .await
@@ -164,17 +180,24 @@ async fn https_uses_local_trust_redirects_only_registered_hosts_and_checks_sni()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));
-    for host in ["shop.test", "another.test"] {
+    let wrong = TcpStream::connect(tls).await.unwrap();
+    assert!(
+        connector
+            .connect("shop.other.example".try_into().unwrap(), wrong)
+            .await
+            .is_err()
+    );
+    for host in [registered.as_str(), &format!("another.{suffix}")] {
         let s = TcpStream::connect(tls).await.unwrap();
         let mut conn = connector
-            .connect("shop.test".try_into().unwrap(), s)
+            .connect(registered.clone().try_into().unwrap(), s)
             .await
             .unwrap();
         conn.write_all(request(host).as_bytes()).await.unwrap();
         let mut body = String::new();
         conn.read_to_string(&mut body).await.unwrap();
         assert!(
-            body.contains(if host == "shop.test" {
+            body.contains(if host == registered {
                 "x-forwarded-proto: https"
             } else {
                 "421"

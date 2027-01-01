@@ -187,7 +187,7 @@ async fn route(
         Endpoint::Http if host.ends_with(".localhost") => {
             (host.strip_suffix(".localhost"), None, false)
         }
-        _ if state.redirect.is_some() => (host.strip_suffix(".test"), state.redirect, false),
+        _ if state.redirect.is_some() => (state.domain.relative(&host), state.redirect, false),
         _ => return reply(StatusCode::MISDIRECTED_REQUEST),
     };
     let port = name.and_then(|name| {
@@ -261,8 +261,9 @@ async fn tls(stream: TcpStream, mut routes: Routes, endpoint: Endpoint) -> anyho
                         routes.tasks = std::sync::Arc::downgrade(&ad.tasks);
                         ad.tls.clone()
                     }),
-                Endpoint::Https => host
-                    .strip_suffix(".test")
+                Endpoint::Https => state
+                    .domain
+                    .relative(&host)
                     .and_then(|name| map.get(name)?.tls.clone()),
                 _ => None,
             }
