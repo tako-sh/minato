@@ -1,0 +1,24 @@
+[tools]
+rust = { version = "1.101.0", profile = "minimal", components = "rustfmt,clippy" }
+hk = "2.19.0"
+
+[hooks]
+postinstall = "hk install --mise"
+
+[tasks.fmt]
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+run = "cargo clippy --all-targets --all-features --locked -- -D warnings"
+
+[tasks.test]
+run = ["cargo test --all-features --locked", "cargo test --no-default-features --locked"]
+
+[tasks.build]
+run = "cargo build --release --locked"
+
+[tasks.ci]
+run = [{ task = "fmt-check" }, { task = "clippy" }, { task = "test" }, "cargo package --locked --allow-dirty"]

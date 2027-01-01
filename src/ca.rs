@@ -1,0 +1,136 @@
+//! Local development certificate authority, extracted from Tako's dev CA.
+//! Only the public certificate belongs in a trust store.
+use crate::{private_dir, validate_label};
+use anyhow::{Context, Result, ensure};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints, PublicKeyData,
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+};
+use time::{Duration, OffsetDateTime};
+use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+
+/// One local issuer per gateway. Private keys never travel over the control socket.
+pub struct Authority {
+    cert: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Authority {
+    /// Create the CA only if both files are absent. Never replace an existing trust identity.
+    pub fn load_or_create(dir: &Path, product: &str) -> Result<Self> {
+        validate_label(product)?;
+        private_dir(dir)?;
+        let lock = fs::File::open(dir)?;
+        lock.lock()?;
+        let cert_path = dir.join("ca.crt");
+        let key_path = dir.join("ca.key");
+        let common = format!("{product} Development CA");
+        if !cert_path.try_exists()? && !key_path.try_exists()? {
+            let mut params = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, &common);
+            dn.push(DnType::OrganizationName, product);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+            params.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::CrlSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
+            params.name_constraints = Some(NameConstraints {
+                permitted_subtrees: vec![GeneralSubtree::DnsName("test".into())],
+                excluded_subtrees: vec![],
+            });
+            let now = OffsetDateTime::now_utc();
+            params.not_before = now - Duration::minutes(5);
+            params.not_after = now + Duration::days(3650);
+            let pair = KeyPair::generate()?;
+            let cert = params.self_signed(&pair)?;
+            let write = |path: &Path, mode: u32, contents: &str| -> Result<()> {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(path)?;
+                file.write_all(contents.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            };
+            write(&key_path, 0o600, &pair.serialize_pem())?;
+            write(&cert_path, 0o644, &cert.pem())?;
+        }
+        let meta = key_path.symlink_metadata().context("missing CA key")?;
+        ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+            "CA key must be a private file"
+        );
+        ensure!(
+            cert_path.symlink_metadata()?.is_file(),
+            "invalid CA certificate path"
+        );
+        let cert = fs::read_to_string(cert_path)?;
+        let key = KeyPair::from_pem(&fs::read_to_string(key_path)?)?;
+        let (rest, pem) = x509_parser::pem::parse_x509_pem(cert.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid CA certificate"))?;
+        ensure!(
+            rest.iter().all(u8::is_ascii_whitespace),
+            "expected one certificate"
+        );
+        let parsed = pem.parse_x509()?;
+        ensure!(
+            parsed.public_key().raw == key.subject_public_key_info()
+                && parsed.is_ca()
+                && parsed.validity().is_valid(),
+            "invalid, expired or mismatched CA pair"
+        );
+        ensure!(
+            parsed
+                .subject()
+                .iter_common_name()
+                .next()
+                .and_then(|v| v.as_str().ok())
+                == Some(common.as_str()),
+            "CA belongs to another product"
+        );
+        let issuer = Issuer::from_ca_cert_pem(&cert, key)?;
+        Ok(Self { cert, issuer })
+    }
+
+    pub fn certificate_pem(&self) -> &str {
+        &self.cert
+    }
+
+    /// Issue a single exact-name TLS identity under .test.
+    pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        crate::validate_name(
+            host.strip_suffix(".test")
+                .context("expected a .test host")?,
+        )?;
+        let mut params = CertificateParams::new(vec![host.into()])?;
+        params.distinguished_name = DistinguishedName::new();
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - Duration::minutes(5);
+        params.not_after = now + Duration::days(365);
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, &self.issuer)?;
+        let server = ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )?;
+        Ok(Arc::new(server))
+    }
+}
