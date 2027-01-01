@@ -1,6 +1,6 @@
 //! Local authoritative DNS for the reserved development zone.
 //! No requests are forwarded upstream.
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 
 use hickory_proto::{
     op::{Message, ResponseCode},
@@ -93,14 +93,6 @@ fn build_dns_response(packet: &[u8], loopback_ip: Ipv4Addr) -> Option<Vec<u8>> {
     }
 
     response.to_vec().ok()
-}
-
-/// Serve development DNS until cancelled. Both addresses must be loopback.
-pub async fn serve(addr: SocketAddr, ip: Ipv4Addr) -> std::io::Result<()> {
-    if !addr.ip().is_loopback() || !ip.is_loopback() {
-        return Err(std::io::Error::other("DNS requires loopback addresses"));
-    }
-    run(&UdpSocket::bind(addr).await?, ip).await
 }
 
 pub(crate) async fn run(socket: &UdpSocket, ip: Ipv4Addr) -> std::io::Result<()> {

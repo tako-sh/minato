@@ -148,3 +148,29 @@ impl Authority {
         Ok(Arc::new(server))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_ca_is_reused_and_never_replaced_on_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("authority");
+        let load = || Authority::load_or_create(&dir, "example-dev");
+        let ca = load().unwrap();
+        assert_eq!(
+            fs::metadata(dir.join("ca.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(ca.certificate_pem(), load().unwrap().certificate_pem());
+        assert!(ca.server_config("example.org").is_err());
+        assert!(Authority::load_or_create(&dir, "other").is_err());
+        fs::write(dir.join("ca.key"), "broken").unwrap();
+        assert!(load().is_err());
+        assert_eq!(fs::read_to_string(dir.join("ca.key")).unwrap(), "broken");
+    }
+}

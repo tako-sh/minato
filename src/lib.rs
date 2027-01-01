@@ -1,19 +1,23 @@
 //! Local development domains and optional LAN sharing. See [Gateway], [Client] and [Lan].
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
-use tokio::net::{TcpListener, UdpSocket, UnixListener};
+use tokio::{
+    net::{TcpListener, UdpSocket, UnixListener},
+    task::JoinSet,
+};
 use tokio_rustls::rustls::ServerConfig;
 
-pub mod ca;
+mod ca;
 mod control;
-pub mod dns;
+mod dns;
 mod lan;
 mod proxy;
 pub mod setup;
@@ -53,13 +57,15 @@ fn validate_name(name: &str) -> Result<()> {
     name.split('.').try_for_each(validate_label)
 }
 
-/// A product can run the gateway in its own process or connect to an existing
-/// gateway via its private control socket. No global state or implicit setup.
+/// The default HTTP gateway runs entirely in memory. HTTPS, LAN sharing
+/// and the optional control socket require a private state directory.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub product: String,
     pub directory: PathBuf,
     pub http_port: u16,
+    /// Allow trusted local processes to manage routes via [Client].
+    pub control_socket: bool,
     /// Optional loopback .test HTTPS and DNS listeners, independent of LAN mode.
     pub https: Option<Https>,
     /// Enables separate .local listeners for explicitly shared routes.
@@ -81,86 +87,147 @@ impl Config {
             product: product.into(),
             directory: directory.into(),
             http_port: 8080,
+            control_socket: false,
             https: None,
             lan: None,
         }
     }
+    /// Path used when [Config::control_socket] is enabled.
     pub fn socket(&self) -> PathBuf {
         self.directory.join("control.sock")
     }
 }
 
-struct Route {
+/// A snapshot of a registered backend and its LAN visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub port: u16,
+    pub shared: bool,
+}
+
+struct Entry {
     target: u16,
     tls: Option<Arc<ServerConfig>>,
     shared: Option<lan::Advertisement>,
 }
 
-#[derive(Clone)]
-struct Routes {
-    ca: Option<Arc<ca::Authority>>,
-    lan: Weak<lan::Publisher>,
+type Workers = Mutex<JoinSet<()>>;
+
+struct State {
+    ca: Option<ca::Authority>,
+    lan: Option<lan::Publisher>,
     redirect: Option<u16>,
     listeners: Vec<u16>,
-    map: Arc<RwLock<BTreeMap<String, Route>>>,
+    map: RwLock<BTreeMap<String, Entry>>,
+    tasks: Arc<Workers>,
+}
+
+/// In-process handle to a gateway's live routes. Clones do not keep it running.
+#[derive(Clone)]
+pub struct Routes {
+    state: Weak<State>,
+    tasks: Weak<Workers>,
 }
 
 impl Routes {
-    fn add(&self, name: &str, port: u16, share: bool) -> Result<()> {
+    fn state(&self) -> Result<Arc<State>> {
+        self.state.upgrade().context("gateway stopped")
+    }
+
+    // Connection tasks only carry weak handles. Dropping the gateway drops
+    // this set and aborts the workers, including upgrades and upstream I/O.
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if let Some(workers) = self.tasks.upgrade() {
+            let mut tasks = workers.lock().unwrap();
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(task);
+        }
+    }
+
+    /// Register a short or dotted name for local access on this computer.
+    pub fn add(&self, name: &str, port: u16) -> Result<()> {
         validate_name(name)?;
+        let state = self.state()?;
         ensure!(
-            port != 0 && !self.listeners.contains(&port),
+            port != 0 && !state.listeners.contains(&port),
             "expected a nonzero backend port distinct from the gateway"
         );
         let name = name.to_ascii_lowercase();
-        let mut map = self.map.write().unwrap();
+        let mut map = state.map.write().unwrap();
         ensure!(!map.contains_key(&name), "route already registered");
-        let tls = self
+        let tls = state
             .ca
             .as_ref()
             .map(|ca| ca.server_config(&format!("{name}.test")))
             .transpose()?;
-        let shared = if share {
-            Some(
-                self.lan
-                    .upgrade()
-                    .context("LAN sharing is disabled")?
-                    .register(&name)?,
-            )
-        } else {
-            None
-        };
         map.insert(
             name,
-            Route {
+            Entry {
                 target: port,
                 tls,
-                shared,
+                shared: None,
             },
         );
         Ok(())
     }
 
-    fn remove(&self, name: &str) -> Result<()> {
+    /// Advertise an existing route as NAME.local. Requires [Config::lan].
+    pub fn share(&self, name: &str) -> Result<()> {
+        let state = self.state()?;
+        let lan = state.lan.as_ref().context("LAN sharing is disabled")?;
         let name = name.to_ascii_lowercase();
-        let mut map = self.map.write().unwrap();
-        let route = map.get(&name).context("unknown route")?;
-        if let Some(ad) = &route.shared {
-            self.lan
-                .upgrade()
-                .context("LAN sharing is disabled")?
-                .unregister(ad)?;
+        let mut map = state.map.write().unwrap();
+        let route = map.get_mut(&name).context("unknown route")?;
+        if route.shared.is_none() {
+            route.shared = Some(lan.register(&name)?);
         }
-        map.remove(&name);
         Ok(())
     }
 
-    fn list(&self) -> BTreeMap<String, u16> {
-        self.map
+    /// Close this route's LAN sessions and withdraw its advertisement. Local access continues.
+    pub fn unshare(&self, name: &str) -> Result<()> {
+        self.withdraw(name, false)
+    }
+
+    /// Remove the route and any corresponding LAN advertisement.
+    pub fn remove(&self, name: &str) -> Result<()> {
+        self.withdraw(name, true)
+    }
+
+    fn withdraw(&self, name: &str, remove: bool) -> Result<()> {
+        let state = self.state()?;
+        let name = name.to_ascii_lowercase();
+        let mut map = state.map.write().unwrap();
+        let route = map.get_mut(&name).context("unknown route")?;
+        if let (Some(lan), Some(ad)) = (&state.lan, &route.shared) {
+            lan.unregister(ad)?;
+            route.shared = None;
+        }
+        if remove {
+            map.remove(&name);
+        }
+        Ok(())
+    }
+
+    /// Return all registered names, or an empty map after shutdown.
+    pub fn list(&self) -> BTreeMap<String, Route> {
+        let Some(state) = self.state.upgrade() else {
+            return BTreeMap::new();
+        };
+        state
+            .map
             .read()
             .unwrap()
             .iter()
-            .map(|(k, v)| (k.clone(), v.target))
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    Route {
+                        port: entry.target,
+                        shared: entry.shared.is_some(),
+                    },
+                )
+            })
             .collect()
     }
 }
@@ -169,20 +236,25 @@ impl Routes {
 pub struct Gateway {
     http: TcpListener,
     secure: Option<(TcpListener, UdpSocket, Ipv4Addr)>,
-    control: UnixListener,
-    lan: Option<(lan::Listeners, Arc<lan::Publisher>)>,
-    routes: Routes,
-    _lock: fs::File,
-    socket: PathBuf,
+    control: Option<UnixListener>,
+    lan: Option<lan::Listeners>,
+    state: Arc<State>,
+    _lock: Option<fs::File>,
 }
 
 impl Gateway {
+    /// Bind listeners and prepare any configured certificate authorities.
     pub async fn bind(config: Config) -> Result<Self> {
         validate_label(&config.product)?;
-        private_dir(&config.directory)?;
-        let lock = fs::File::open(&config.directory)?;
-        lock.try_lock()
-            .context("gateway already running for this directory")?;
+        let lock = if config.control_socket || config.https.is_some() || config.lan.is_some() {
+            private_dir(&config.directory)?;
+            let lock = fs::File::open(&config.directory)?;
+            lock.try_lock()
+                .context("gateway already running for this directory")?;
+            Some(lock)
+        } else {
+            None
+        };
         let http = TcpListener::bind((Ipv4Addr::LOCALHOST, config.http_port)).await?;
         let mut ca = None;
         let mut redirect = None;
@@ -193,55 +265,49 @@ impl Gateway {
             );
             let https = TcpListener::bind((Ipv4Addr::LOCALHOST, tls.port)).await?;
             let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, tls.dns_port)).await?;
-            ca = Some(Arc::new(ca::Authority::load_or_create(
+            ca = Some(ca::Authority::load_or_create(
                 &config.directory.join("ca"),
                 &config.product,
-            )?));
+            )?);
             redirect = Some(tls.public_port);
             Some((https, dns, tls.address))
         } else {
             None
         };
-        let lan = if let Some(settings) = &config.lan {
+        let (lan, publisher) = if let Some(settings) = &config.lan {
             let (listeners, publisher) =
                 lan::Publisher::bind(settings, &config.directory, &config.product).await?;
-            Some((listeners, Arc::new(publisher)))
+            (Some(listeners), Some(publisher))
         } else {
-            None
+            (None, None)
         };
-        let socket = config.socket();
-        if let Ok(meta) = socket.symlink_metadata() {
-            use std::os::unix::fs::FileTypeExt;
-            ensure!(meta.file_type().is_socket(), "unexpected control path");
-            fs::remove_file(&socket)?;
-        }
-        let control = UnixListener::bind(&socket)?;
         let mut listeners = vec![http.local_addr()?.port()];
         if let Some((tls, _, _)) = &secure {
             listeners.push(tls.local_addr()?.port());
         }
-        if let Some((_, publisher)) = &lan
+        if let Some(publisher) = &publisher
             && publisher.https.ip().is_loopback()
         {
             listeners.extend([publisher.https.port(), publisher.certificate.address.port()]);
         }
+        let control = config
+            .control_socket
+            .then(|| control::bind(&config.socket()))
+            .transpose()?;
         Ok(Self {
             http,
             secure,
             control,
-            routes: Routes {
+            lan,
+            state: Arc::new(State {
                 listeners,
-                lan: lan
-                    .as_ref()
-                    .map(|(_, p)| Arc::downgrade(p))
-                    .unwrap_or_default(),
+                lan: publisher,
                 map: Default::default(),
                 ca,
                 redirect,
-            },
-            lan,
+                tasks: Default::default(),
+            }),
             _lock: lock,
-            socket,
         })
     }
 
@@ -257,35 +323,32 @@ impl Gateway {
 
     /// Public LAN certificate download and QR codes, if sharing is enabled.
     pub fn certificate(&self) -> Option<&Certificate> {
-        Some(&self.lan.as_ref()?.1.certificate)
+        Some(&self.state.lan.as_ref()?.certificate)
     }
 
     pub fn lan_https_addr(&self) -> Option<SocketAddr> {
-        Some(self.lan.as_ref()?.1.https)
+        Some(self.state.lan.as_ref()?.https)
     }
 
-    /// Register a short or dotted name, e.g. "api.shop", for local use only.
-    pub fn add(&self, name: &str, port: u16) -> Result<()> {
-        self.routes.add(name, port, false)
+    /// Keep this handle to update routes after moving the gateway into [Self::serve].
+    pub fn routes(&self) -> Routes {
+        Routes {
+            state: Arc::downgrade(&self.state),
+            tasks: Arc::downgrade(&self.state.tasks),
+        }
     }
 
-    /// Register locally and advertise NAME.local over mDNS. Requires [Config::lan].
-    pub fn share(&self, name: &str, port: u16) -> Result<()> {
-        self.routes.add(name, port, true)
-    }
-    pub fn remove(&self, name: &str) -> Result<()> {
-        self.routes.remove(name)
-    }
-
+    /// Run until cancelled. Dropping this future also stops active connections.
     pub async fn serve(self) -> Result<()> {
         use proxy::Endpoint;
+        let routes = self.routes();
         let lan = async {
-            let Some((listeners, _)) = &self.lan else {
+            let Some(listeners) = &self.lan else {
                 return std::future::pending().await;
             };
             tokio::select! {
-                result=proxy::listen(&listeners.http,&self.routes,Endpoint::LanHttp)=>result,
-                result=proxy::listen(&listeners.https,&self.routes,Endpoint::LanHttps)=>result,
+                result=proxy::listen(&listeners.http,&routes,Endpoint::LanHttp)=>result,
+                result=proxy::listen(&listeners.https,&routes,Endpoint::LanHttps)=>result,
             }
         };
         let https = async {
@@ -293,15 +356,15 @@ impl Gateway {
                 return std::future::pending().await;
             };
             tokio::select! {
-                result=proxy::listen(listener,&self.routes,Endpoint::Https)=>result,
+                result=proxy::listen(listener,&routes,Endpoint::Https)=>result,
                 result=dns::run(dns,*ip)=>result
             }
         };
         tokio::select! {
-            result=proxy::listen(&self.http,&self.routes,Endpoint::Http)=>result?,
+            result=proxy::listen(&self.http,&routes,Endpoint::Http)=>result?,
             result=https=>result?,
             result=lan=>result?,
-            result=control::run(&self.control,&self.routes)=>result?,
+            result=control::run(self.control.as_ref(),&routes)=>result?,
         }
         Ok(())
     }
@@ -309,6 +372,11 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket);
+        if let Some(listener) = &self.control
+            && let Ok(addr) = listener.local_addr()
+            && let Some(path) = addr.as_pathname()
+        {
+            let _ = fs::remove_file(path);
+        }
     }
 }

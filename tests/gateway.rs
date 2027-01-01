@@ -1,8 +1,7 @@
-use minato::{Client, Config, Gateway, Https, ca::Authority};
+use minato::{Client, Config, Gateway, Https, Route};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
-    os::unix::fs::PermissionsExt,
     time::Duration,
 };
 use tokio::{
@@ -54,8 +53,11 @@ async fn backend() -> u16 {
                 if message.contains("upgrade: websocket") {
                     s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
                     let mut msg = [0; 4];
-                    s.read_exact(&mut msg).await.unwrap();
-                    s.write_all(&msg).await.unwrap();
+                    while s.read_exact(&mut msg).await.is_ok() {
+                        if s.write_all(&msg).await.is_err() {
+                            break;
+                        }
+                    }
                 } else {
                     s.write_all(
                         format!(
@@ -76,15 +78,16 @@ async fn backend() -> u16 {
 #[tokio::test]
 async fn shared_gateway_registration_is_live_and_rejects_conflicts() {
     let tmp = tempfile::tempdir().unwrap();
-    let config = local(tmp.path());
+    let mut config = local(tmp.path());
+    config.control_socket = true;
     let gateway = Gateway::bind(config.clone()).await.unwrap();
     assert!(Gateway::bind(config.clone()).await.is_err());
     let addr = gateway.http_addr().unwrap();
     assert!(gateway.https_addr().is_none());
     assert!(!config.directory.join("ca").exists());
-    assert!(gateway.add("loop", addr.port()).is_err());
+    assert!(gateway.routes().add("loop", addr.port()).is_err());
     for bad in ["", "bad..label", ".test", "a.b/hi", "foo:12", "-invalid"] {
-        assert!(gateway.add(bad, 3000).is_err());
+        assert!(gateway.routes().add(bad, 3000).is_err());
     }
     let serve = tokio::spawn(gateway.serve());
     let first = Client::new(config.socket());
@@ -92,7 +95,13 @@ async fn shared_gateway_registration_is_live_and_rejects_conflicts() {
     let port = backend().await;
     first.add("api.shop", port).await.unwrap();
     assert!(other.add("API.shop", port).await.is_err());
-    assert_eq!(other.list().await.unwrap()["api.shop"], port);
+    assert_eq!(
+        other.list().await.unwrap()["api.shop"],
+        Route {
+            port,
+            shared: false
+        }
+    );
     let resp = get(addr, "API.shop.localhost:8080").await;
     assert!(
         resp.contains("get /path?a=1") && resp.contains("x-forwarded-proto: http"),
@@ -122,7 +131,8 @@ async fn https_uses_local_trust_redirects_only_registered_hosts_and_checks_sni()
     let http = gateway.http_addr().unwrap();
     let tls = gateway.https_addr().unwrap();
     let dns = gateway.dns_addr().unwrap();
-    gateway.add("shop", backend().await).unwrap();
+    assert!(!config.socket().exists());
+    gateway.routes().add("shop", backend().await).unwrap();
     let serve = tokio::spawn(gateway.serve());
     let reply = get(http, "shop.test").await;
     assert!(
@@ -175,15 +185,15 @@ async fn https_uses_local_trust_redirects_only_registered_hosts_and_checks_sni()
     serve.abort();
 }
 
-#[tokio::test]
-async fn upgrades_remain_bidirectional() {
-    let tmp = tempfile::tempdir().unwrap();
-    let gateway = Gateway::bind(local(tmp.path())).await.unwrap();
-    gateway.add("web", backend().await).unwrap();
-    let addr = gateway.http_addr().unwrap();
-    let serve = tokio::spawn(gateway.serve());
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(b"GET / HTTP/1.1\r\nHost: web.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+async fn upgrade(s: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin), host: &str) {
+    s.write_all(
+        format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
     timeout(Duration::from_secs(5), async {
         let mut buf = Vec::new();
         while !buf.ends_with(b"\r\n\r\n") {
@@ -197,29 +207,20 @@ async fn upgrades_remain_bidirectional() {
     })
     .await
     .unwrap();
-    serve.abort();
 }
 
-#[test]
-fn private_ca_is_reused_and_never_replaced_on_corruption() {
+#[tokio::test]
+async fn websocket_is_bidirectional_and_closes_on_gateway_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("authority");
-    let load = || Authority::load_or_create(&dir, "example-dev");
-    let ca = load().unwrap();
-    assert_eq!(
-        fs::metadata(dir.join("ca.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(ca.certificate_pem(), load().unwrap().certificate_pem());
-    assert!(ca.server_config("example.org").is_err());
-    assert!(Authority::load_or_create(&dir, "other").is_err());
-    fs::write(dir.join("ca.key"), "broken").unwrap();
-    assert!(load().is_err());
-    assert_eq!(fs::read_to_string(dir.join("ca.key")).unwrap(), "broken");
+    let gateway = Gateway::bind(local(tmp.path())).await.unwrap();
+    gateway.routes().add("web", backend().await).unwrap();
+    let addr = gateway.http_addr().unwrap();
+    let serve = tokio::spawn(gateway.serve());
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    upgrade(&mut s, "web.localhost").await;
+    serve.abort();
+    let _ = serve.await;
+    assert_closed(&mut s).await;
 }
 
 fn lan_config(path: &std::path::Path) -> Config {
@@ -238,8 +239,10 @@ async fn sharing_is_explicit_and_cannot_bind_a_wildcard() {
     let mut config = local(tmp.path());
     let gateway = Gateway::bind(config.clone()).await.unwrap();
     assert!(gateway.certificate().is_none());
-    assert!(gateway.share("app", 3000).is_err());
-    gateway.add("app", 3000).unwrap();
+    let routes = gateway.routes();
+    routes.add("app", 3000).unwrap();
+    assert!(routes.share("app").is_err());
+    assert!(!routes.list()["app"].shared);
     assert!(!config.directory.join("lan-ca").exists());
     drop(gateway);
     for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(203, 0, 113, 1)] {
@@ -252,7 +255,8 @@ async fn sharing_is_explicit_and_cannot_bind_a_wildcard() {
 async fn lan_qr_bootstraps_only_shared_hosts_and_never_serves_the_private_key() {
     use sha2::{Digest, Sha256};
     let tmp = tempfile::tempdir().unwrap();
-    let config = lan_config(tmp.path());
+    let mut config = lan_config(tmp.path());
+    config.control_socket = true;
     let gateway = Gateway::bind(config.clone()).await.unwrap();
     let loopback = gateway.http_addr().unwrap();
     let tls = gateway.lan_https_addr().unwrap();
@@ -276,11 +280,22 @@ async fn lan_qr_bootstraps_only_shared_hosts_and_never_serves_the_private_key() 
     );
     let fingerprint = ca.fingerprint();
     let target = backend().await;
-    gateway.add("private", target).unwrap();
-    assert!(gateway.share("private", target).is_err());
+    let routes = gateway.routes();
+    routes.add("private", target).unwrap();
+    assert!(routes.share("missing").is_err());
     let client = Client::new(config.socket());
     let serve = tokio::spawn(gateway.serve());
-    client.share("API.shop", target).await.unwrap();
+    client.add("api.shop", target).await.unwrap();
+    assert!(!routes.list()["api.shop"].shared);
+    client.share("API.shop").await.unwrap();
+    assert_eq!(
+        routes.list()["api.shop"],
+        Route {
+            port: target,
+            shared: true
+        }
+    );
+    assert_eq!(client.list().await.unwrap(), routes.list());
     assert!(get(loopback, "api.shop.localhost").await.contains("200 OK"));
     assert!(get(loopback, "api.shop.local").await.contains("421"));
     for host in [
@@ -359,7 +374,25 @@ async fn lan_qr_bootstraps_only_shared_hosts_and_never_serves_the_private_key() 
             "421"
         }));
     }
-    client.remove("api.shop").await.unwrap();
+    let mut websocket = connector
+        .connect(
+            "api.shop.local".try_into().unwrap(),
+            TcpStream::connect(tls).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    upgrade(&mut websocket, "api.shop.local").await;
+    routes.unshare("API.shop").unwrap();
+    assert_closed(&mut websocket).await;
+    let listing = client.list().await.unwrap();
+    assert_eq!(
+        listing["api.shop"],
+        Route {
+            port: target,
+            shared: false
+        }
+    );
+    assert!(get(loopback, "api.shop.localhost").await.contains("200 OK"));
     assert!(get(addr, "api.shop.local").await.contains("421"));
     let stream = TcpStream::connect(tls).await.unwrap();
     assert!(
@@ -368,6 +401,12 @@ async fn lan_qr_bootstraps_only_shared_hosts_and_never_serves_the_private_key() 
             .await
             .is_err()
     );
+    routes.share("api.shop").unwrap();
+    assert!(get(addr, "api.shop.local").await.contains("308"));
+    client.unshare("api.shop").await.unwrap();
+    assert!(!routes.list()["api.shop"].shared);
+    client.remove("api.shop").await.unwrap();
+    assert!(!routes.list().contains_key("api.shop"));
     serve.abort();
 }
 
@@ -382,7 +421,8 @@ async fn publishes_a_real_mdns_address_on_the_selected_interface() {
     resolver.disable_interface(IfKind::All).unwrap();
     resolver.enable_interface(IfKind::LoopbackV4).unwrap();
     let events = resolver.resolve_hostname(&host, Some(6000)).unwrap();
-    gateway.share(&name, backend().await).unwrap();
+    gateway.routes().add(&name, backend().await).unwrap();
+    gateway.routes().share(&name).unwrap();
     let mut found = false;
     while let Ok(event) = events.recv_timeout(Duration::from_secs(8)) {
         match event {
@@ -396,7 +436,86 @@ async fn publishes_a_real_mdns_address_on_the_selected_interface() {
             _ => {}
         }
     }
-    gateway.remove(&name).unwrap();
+    gateway.routes().remove(&name).unwrap();
     resolver.shutdown().unwrap();
     assert!(found, "mDNS did not resolve {host} on loopback");
+}
+
+async fn assert_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let result = timeout(Duration::from_secs(2), stream.read_u8())
+        .await
+        .expect("connection survived gateway shutdown");
+    assert!(matches!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    ));
+}
+
+#[tokio::test]
+async fn live_routes_work_without_a_directory_or_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = local(&tmp.path().join("z".repeat(120)));
+    let gateway = Gateway::bind(config.clone()).await.unwrap();
+    let addr = gateway.http_addr().unwrap();
+    let routes = gateway.routes();
+    let serving = tokio::spawn(gateway.serve());
+    let port = backend().await;
+    assert!(get(addr, "api.localhost").await.contains("421"));
+    routes.add("API", port).unwrap();
+    assert!(get(addr, "api.localhost").await.contains("200 OK"));
+    assert_eq!(
+        routes.clone().list()["api"],
+        Route {
+            port,
+            shared: false
+        }
+    );
+    routes.remove("api").unwrap();
+    assert!(get(addr, "api.localhost").await.contains("421"));
+    assert!(!config.directory.exists());
+    serving.abort();
+    let _ = serving.await;
+    assert!(routes.add("api", port).is_err());
+    assert!(routes.list().is_empty());
+}
+
+#[tokio::test]
+async fn keep_alive_connections_cannot_outlive_a_gateway_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = local(tmp.path());
+    let gateway = Gateway::bind(cfg.clone()).await.unwrap();
+    let addr = gateway.http_addr().unwrap();
+    let routes = gateway.routes();
+    routes.add("api", backend().await).unwrap();
+    let serving = tokio::spawn(gateway.serve());
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    // Two requests on the same connection prove it was reusable before cancellation.
+    for _ in 0..2 {
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(stream.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(headers).unwrap().to_lowercase();
+        assert!(headers.starts_with("http/1.1 200"));
+        let len = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        stream.read_exact(&mut vec![0; len]).await.unwrap();
+    }
+    serving.abort();
+    let _ = serving.await;
+    cfg.http_port = addr.port();
+    let replacement = Gateway::bind(cfg).await.unwrap();
+    let next = tokio::spawn(replacement.serve());
+    assert_closed(&mut stream).await;
+    assert!(get(addr, "api.localhost").await.contains("421"));
+    assert!(routes.list().is_empty());
+    next.abort();
 }

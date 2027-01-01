@@ -18,7 +18,7 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 
-/// Bind only this interface. Only routes registered with [crate::Gateway::share]
+/// Bind only this interface. Only routes registered with [crate::Routes::share]
 /// or [crate::Client::share] will be reachable over the network.
 #[derive(Clone, Debug)]
 pub struct Lan {
@@ -123,7 +123,11 @@ impl Publisher {
         info.set_interfaces(vec![IfKind::Addr(self.https.ip())]);
         let fullname = info.get_fullname().to_owned();
         self.daemon.register(info)?;
-        Ok(Advertisement { fullname, tls })
+        Ok(Advertisement {
+            fullname,
+            tls,
+            tasks: Default::default(),
+        })
     }
 
     pub fn unregister(&self, advertisement: &Advertisement) -> Result<()> {
@@ -142,4 +146,5 @@ impl Drop for Publisher {
 pub(crate) struct Advertisement {
     fullname: String,
     pub tls: Arc<ServerConfig>,
+    pub tasks: Arc<crate::Workers>,
 }

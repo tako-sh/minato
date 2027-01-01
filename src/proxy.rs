@@ -74,6 +74,7 @@ fn strip(headers: &mut hyper::HeaderMap, upgrade: bool) {
 }
 
 async fn forward(
+    routes: &Routes,
     mut req: Request<Incoming>,
     port: u16,
     secure: bool,
@@ -105,7 +106,7 @@ async fn forward(
     .await??;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await?;
-    tokio::spawn(async move {
+    routes.spawn(async move {
         let _ = connection.with_upgrades().await;
     });
     let mut res = sender.send_request(req).await?;
@@ -115,7 +116,7 @@ async fn forward(
             return Ok(reply(StatusCode::BAD_GATEWAY));
         };
         let outgoing = hyper::upgrade::on(&mut res);
-        tokio::spawn(async move {
+        routes.spawn(async move {
             if let Ok((a, b)) = tokio::try_join!(incoming, outgoing) {
                 let _ =
                     tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
@@ -150,9 +151,12 @@ async fn route(
     if sni.is_some_and(|s| s != host) {
         return reply(StatusCode::MISDIRECTED_REQUEST);
     }
+    let Some(state) = routes.state.upgrade() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let (name, redirect, shared) = match endpoint {
         Endpoint::LanHttp | Endpoint::LanHttps => {
-            let Some(lan) = routes.lan.upgrade() else {
+            let Some(lan) = &state.lan else {
                 return reply(StatusCode::SERVICE_UNAVAILABLE);
             };
             let cert = &lan.certificate;
@@ -179,11 +183,11 @@ async fn route(
         Endpoint::Http if host.ends_with(".localhost") => {
             (host.strip_suffix(".localhost"), None, false)
         }
-        _ if routes.redirect.is_some() => (host.strip_suffix(".test"), routes.redirect, false),
+        _ if state.redirect.is_some() => (host.strip_suffix(".test"), state.redirect, false),
         _ => return reply(StatusCode::MISDIRECTED_REQUEST),
     };
     let port = name.and_then(|name| {
-        let map = routes.map.read().unwrap();
+        let map = state.map.read().unwrap();
         let route = map.get(name)?;
         (!shared || route.shared.is_some()).then_some(route.target)
     });
@@ -209,7 +213,8 @@ async fn route(
             )
             .unwrap();
     }
-    forward(req, port, sni.is_some())
+    drop(state);
+    forward(routes, req, port, sni.is_some())
         .await
         .unwrap_or_else(|_| reply(StatusCode::BAD_GATEWAY))
 }
@@ -231,7 +236,7 @@ async fn http(
         .await;
 }
 
-async fn tls(stream: TcpStream, routes: Routes, endpoint: Endpoint) -> anyhow::Result<()> {
+async fn tls(stream: TcpStream, mut routes: Routes, endpoint: Endpoint) -> anyhow::Result<()> {
     let (stream, name) = timeout(Duration::from_secs(10), async {
         let hello = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let host = hello
@@ -240,12 +245,18 @@ async fn tls(stream: TcpStream, routes: Routes, endpoint: Endpoint) -> anyhow::R
             .ok_or_else(|| io::Error::other("missing SNI"))?
             .to_ascii_lowercase();
         let config = {
-            let map = routes.map.read().unwrap();
+            let state = routes.state()?;
+            let map = state.map.read().unwrap();
             match endpoint {
                 Endpoint::LanHttps => host
                     .strip_suffix(".local")
                     .and_then(|name| map.get(name)?.shared.as_ref())
-                    .map(|ad| ad.tls.clone()),
+                    .map(|ad| {
+                        // End existing LAN sessions and upgrades on unshare,
+                        // even if the same name is immediately shared again.
+                        routes.tasks = std::sync::Arc::downgrade(&ad.tasks);
+                        ad.tls.clone()
+                    }),
                 Endpoint::Https => host
                     .strip_suffix(".test")
                     .and_then(|name| map.get(name)?.tls.clone()),
@@ -253,10 +264,10 @@ async fn tls(stream: TcpStream, routes: Routes, endpoint: Endpoint) -> anyhow::R
             }
             .ok_or_else(|| io::Error::other("unregistered host"))?
         };
-        Ok::<_, io::Error>((hello.into_stream(config).await?, host))
+        Ok::<_, anyhow::Error>((hello.into_stream(config).await?, host))
     })
     .await??;
-    http(stream, routes, endpoint, Some(name)).await;
+    routes.spawn(http(stream, routes.clone(), endpoint, Some(name)));
     Ok(())
 }
 
@@ -267,12 +278,12 @@ pub(super) async fn listen(
 ) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let routes = routes.clone();
-        tokio::spawn(async move {
+        let handle = routes.clone();
+        routes.spawn(async move {
             if matches!(endpoint, Endpoint::Https | Endpoint::LanHttps) {
-                let _ = tls(stream, routes, endpoint).await;
+                let _ = tls(stream, handle, endpoint).await;
             } else {
-                http(stream, routes, endpoint, None).await;
+                http(stream, handle, endpoint, None).await;
             }
         });
     }
