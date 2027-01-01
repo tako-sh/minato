@@ -19,7 +19,7 @@ use tokio_rustls::{
 };
 
 fn local(path: &std::path::Path) -> Config {
-    let mut c = Config::new("example-dev-proxy", path.join("state"));
+    let mut c = Config::new("myapp", path.join("state"));
     c.http_port = 0;
     c
 }
@@ -220,4 +220,183 @@ fn private_ca_is_reused_and_never_replaced_on_corruption() {
     fs::write(dir.join("ca.key"), "broken").unwrap();
     assert!(load().is_err());
     assert_eq!(fs::read_to_string(dir.join("ca.key")).unwrap(), "broken");
+}
+
+fn lan_config(path: &std::path::Path) -> Config {
+    let mut cfg = local(path);
+    cfg.lan = Some(minato::Lan {
+        address: Ipv4Addr::LOCALHOST,
+        http_port: 0,
+        https_port: 0,
+    });
+    cfg
+}
+
+#[tokio::test]
+async fn sharing_is_explicit_and_cannot_bind_a_wildcard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = local(tmp.path());
+    let gateway = Gateway::bind(config.clone()).await.unwrap();
+    assert!(gateway.certificate().is_none());
+    assert!(gateway.share("app", 3000).is_err());
+    gateway.add("app", 3000).unwrap();
+    assert!(!config.directory.join("lan-ca").exists());
+    drop(gateway);
+    for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(203, 0, 113, 1)] {
+        config.lan = Some(minato::Lan::new(ip));
+        assert!(Gateway::bind(config.clone()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn lan_qr_bootstraps_only_shared_hosts_and_never_serves_the_private_key() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let config = lan_config(tmp.path());
+    let gateway = Gateway::bind(config.clone()).await.unwrap();
+    let loopback = gateway.http_addr().unwrap();
+    let tls = gateway.lan_https_addr().unwrap();
+    let ca = gateway.certificate().unwrap();
+    let url = ca.url();
+    let uri: hyper::Uri = url.parse().unwrap();
+    let authority = uri.authority().unwrap().as_str();
+    let addr: SocketAddr = authority.parse().unwrap();
+    assert_eq!(uri.scheme_str(), Some("http"));
+    assert_eq!(uri.path(), "/ca.crt");
+    let expected = qrcode::QrCode::new(&url).unwrap();
+    assert_eq!(
+        ca.qr_code().unwrap(),
+        expected
+            .render::<qrcode::render::unicode::Dense1x2>()
+            .build()
+    );
+    assert_eq!(
+        ca.qr_svg().unwrap(),
+        expected.render::<qrcode::render::svg::Color>().build()
+    );
+    let fingerprint = ca.fingerprint();
+    let target = backend().await;
+    gateway.add("private", target).unwrap();
+    assert!(gateway.share("private", target).is_err());
+    let client = Client::new(config.socket());
+    let serve = tokio::spawn(gateway.serve());
+    client.share("API.shop", target).await.unwrap();
+    assert!(get(loopback, "api.shop.localhost").await.contains("200 OK"));
+    assert!(get(loopback, "api.shop.local").await.contains("421"));
+    for host in [
+        "private.local",
+        "private.localhost",
+        "api.shop.test",
+        "missing.local",
+    ] {
+        assert!(get(addr, host).await.contains("421"));
+    }
+    let redirect = get(addr, "api.shop.local").await;
+    assert!(
+        redirect.contains(&format!("https://api.shop.local:{}/path?a=1", tls.port())),
+        "{redirect}"
+    );
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n",
+                uri.path()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut bytes = vec![];
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let boundary = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert!(String::from_utf8_lossy(&bytes[..boundary]).contains("application/x-x509-ca-cert"));
+    let download = &bytes[boundary + 4..];
+    let public = fs::read(config.directory.join("lan-ca/ca.crt")).unwrap();
+    assert_eq!(
+        download,
+        CertificateDer::from_pem_slice(&public).unwrap().as_ref()
+    );
+    assert_eq!(
+        fingerprint
+            .split(':')
+            .map(|v| u8::from_str_radix(v, 16).unwrap())
+            .collect::<Vec<_>>(),
+        Sha256::digest(download).to_vec()
+    );
+    assert!(!config.directory.join("ca").exists());
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /ca.key HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    assert!(text.contains("421"));
+
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(download.to_vec())).unwrap();
+    let connector = TlsConnector::from(std::sync::Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    for host in ["api.shop.local", "private.local", "api.shop.localhost"] {
+        let stream = TcpStream::connect(tls).await.unwrap();
+        let mut conn = connector
+            .connect("api.shop.local".try_into().unwrap(), stream)
+            .await
+            .unwrap();
+        conn.write_all(request(host).as_bytes()).await.unwrap();
+        let mut body = String::new();
+        conn.read_to_string(&mut body).await.unwrap();
+        assert!(body.contains(if host == "api.shop.local" {
+            "x-forwarded-proto: https"
+        } else {
+            "421"
+        }));
+    }
+    client.remove("api.shop").await.unwrap();
+    assert!(get(addr, "api.shop.local").await.contains("421"));
+    let stream = TcpStream::connect(tls).await.unwrap();
+    assert!(
+        connector
+            .connect("api.shop.local".try_into().unwrap(), stream)
+            .await
+            .is_err()
+    );
+    serve.abort();
+}
+
+#[tokio::test]
+async fn publishes_a_real_mdns_address_on_the_selected_interface() {
+    use mdns_sd::{HostnameResolutionEvent, IfKind, ServiceDaemon};
+    let tmp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::bind(lan_config(tmp.path())).await.unwrap();
+    let name = format!("dev-{}.shop", std::process::id());
+    let host = format!("{name}.local.");
+    let resolver = ServiceDaemon::new().unwrap();
+    resolver.disable_interface(IfKind::All).unwrap();
+    resolver.enable_interface(IfKind::LoopbackV4).unwrap();
+    let events = resolver.resolve_hostname(&host, Some(6000)).unwrap();
+    gateway.share(&name, backend().await).unwrap();
+    let mut found = false;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(8)) {
+        match event {
+            HostnameResolutionEvent::AddressesFound(domain, addresses) if domain == host => {
+                found = addresses
+                    .iter()
+                    .any(|a| a.to_ip_addr() == Ipv4Addr::LOCALHOST);
+                break;
+            }
+            HostnameResolutionEvent::SearchTimeout(_) => break,
+            _ => {}
+        }
+    }
+    gateway.remove(&name).unwrap();
+    resolver.shutdown().unwrap();
+    assert!(found, "mDNS did not resolve {host} on loopback");
 }

@@ -16,6 +16,14 @@ use tokio::{
 };
 use tokio_rustls::{LazyConfigAcceptor, rustls::server::Acceptor};
 
+#[derive(Clone, Copy)]
+pub(super) enum Endpoint {
+    Http,
+    Https,
+    LanHttp,
+    LanHttps,
+}
+
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 fn reply(code: StatusCode) -> Response<Body> {
@@ -118,7 +126,12 @@ async fn forward(
     Ok(res.map(|body| body.boxed_unsync()))
 }
 
-async fn route(req: Request<Incoming>, routes: &Routes, sni: Option<&str>) -> Response<Body> {
+async fn route(
+    req: Request<Incoming>,
+    routes: &Routes,
+    endpoint: Endpoint,
+    sni: Option<&str>,
+) -> Response<Body> {
     if req.method() == hyper::Method::CONNECT
         || req.uri().authority().is_some()
         || req.headers().get_all(header::HOST).iter().count() != 1
@@ -134,22 +147,51 @@ async fn route(req: Request<Incoming>, routes: &Routes, sni: Option<&str>) -> Re
         return reply(StatusCode::BAD_REQUEST);
     };
     let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
-    let name = match (
-        sni,
-        host.strip_suffix(".test"),
-        host.strip_suffix(".localhost"),
-    ) {
-        (None, _, Some(n)) => n,
-        (None, Some(n), _) if routes.redirect.is_some() => n,
-        (Some(s), Some(n), _) if s == host => n,
+    if sni.is_some_and(|s| s != host) {
+        return reply(StatusCode::MISDIRECTED_REQUEST);
+    }
+    let (name, redirect, shared) = match endpoint {
+        Endpoint::LanHttp | Endpoint::LanHttps => {
+            let Some(lan) = routes.lan.upgrade() else {
+                return reply(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let cert = &lan.certificate;
+            if matches!(endpoint, Endpoint::LanHttp)
+                && host == cert.address.ip().to_string()
+                && req.uri().path() == "/ca.crt"
+            {
+                if req.method() != hyper::Method::GET && req.method() != hyper::Method::HEAD {
+                    return reply(StatusCode::METHOD_NOT_ALLOWED);
+                }
+                return Response::builder()
+                    .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
+                    .header(header::CONTENT_DISPOSITION, "attachment; filename=ca.crt")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(
+                        Full::new(Bytes::copy_from_slice(&cert.der))
+                            .map_err(|never| match never {})
+                            .boxed_unsync(),
+                    )
+                    .unwrap();
+            }
+            (host.strip_suffix(".local"), Some(lan.https.port()), true)
+        }
+        Endpoint::Http if host.ends_with(".localhost") => {
+            (host.strip_suffix(".localhost"), None, false)
+        }
+        _ if routes.redirect.is_some() => (host.strip_suffix(".test"), routes.redirect, false),
         _ => return reply(StatusCode::MISDIRECTED_REQUEST),
     };
-    let Some(port) = routes.map.read().unwrap().get(name).map(|r| r.target) else {
+    let port = name.and_then(|name| {
+        let map = routes.map.read().unwrap();
+        let route = map.get(name)?;
+        (!shared || route.shared.is_some()).then_some(route.target)
+    });
+    let Some(port) = port else {
         return reply(StatusCode::MISDIRECTED_REQUEST);
     };
     if sni.is_none()
-        && host.ends_with(".test")
-        && let Some(https) = routes.redirect
+        && let Some(https) = redirect
     {
         let suffix = if https == 443 {
             String::new()
@@ -175,10 +217,12 @@ async fn route(req: Request<Incoming>, routes: &Routes, sni: Option<&str>) -> Re
 async fn http(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     routes: Routes,
+    endpoint: Endpoint,
     sni: Option<String>,
 ) {
-    let service =
-        service_fn(|req| async { Ok::<_, Infallible>(route(req, &routes, sni.as_deref()).await) });
+    let service = service_fn(|req| async {
+        Ok::<_, Infallible>(route(req, &routes, endpoint, sni.as_deref()).await)
+    });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(Duration::from_secs(20))
@@ -187,7 +231,7 @@ async fn http(
         .await;
 }
 
-async fn tls(stream: TcpStream, routes: Routes) -> anyhow::Result<()> {
+async fn tls(stream: TcpStream, routes: Routes, endpoint: Endpoint) -> anyhow::Result<()> {
     let (stream, name) = timeout(Duration::from_secs(10), async {
         let hello = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
         let host = hello
@@ -195,30 +239,40 @@ async fn tls(stream: TcpStream, routes: Routes) -> anyhow::Result<()> {
             .server_name()
             .ok_or_else(|| io::Error::other("missing SNI"))?
             .to_ascii_lowercase();
-        let config = host
-            .strip_suffix(".test")
-            .and_then(|n| routes.map.read().unwrap().get(n)?.tls.clone())
-            .ok_or_else(|| io::Error::other("unregistered host"))?;
+        let config = {
+            let map = routes.map.read().unwrap();
+            match endpoint {
+                Endpoint::LanHttps => host
+                    .strip_suffix(".local")
+                    .and_then(|name| map.get(name)?.shared.as_ref())
+                    .map(|ad| ad.tls.clone()),
+                Endpoint::Https => host
+                    .strip_suffix(".test")
+                    .and_then(|name| map.get(name)?.tls.clone()),
+                _ => None,
+            }
+            .ok_or_else(|| io::Error::other("unregistered host"))?
+        };
         Ok::<_, io::Error>((hello.into_stream(config).await?, host))
     })
     .await??;
-    http(stream, routes, Some(name)).await;
+    http(stream, routes, endpoint, Some(name)).await;
     Ok(())
 }
 
 pub(super) async fn listen(
     listener: &TcpListener,
     routes: &Routes,
-    secure: bool,
+    endpoint: Endpoint,
 ) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let routes = routes.clone();
         tokio::spawn(async move {
-            if secure {
-                let _ = tls(stream, routes).await;
+            if matches!(endpoint, Endpoint::Https | Endpoint::LanHttps) {
+                let _ = tls(stream, routes, endpoint).await;
             } else {
-                http(stream, routes, None).await;
+                http(stream, routes, endpoint, None).await;
             }
         });
     }

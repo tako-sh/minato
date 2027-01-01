@@ -16,22 +16,35 @@ use std::{
 use time::{Duration, OffsetDateTime};
 use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
-/// One local issuer per gateway. Private keys never travel over the control socket.
+/// An issuer restricted to one development zone. Private keys never travel over the control socket.
 pub struct Authority {
     cert: String,
+    zone: &'static str,
     issuer: Issuer<'static, KeyPair>,
 }
 
 impl Authority {
     /// Create the CA only if both files are absent. Never replace an existing trust identity.
     pub fn load_or_create(dir: &Path, product: &str) -> Result<Self> {
+        Self::load(dir, product, "test")
+    }
+
+    pub(crate) fn lan(dir: &Path, product: &str) -> Result<Self> {
+        Self::load(dir, product, "local")
+    }
+
+    fn load(dir: &Path, product: &str, zone: &'static str) -> Result<Self> {
         validate_label(product)?;
         private_dir(dir)?;
         let lock = fs::File::open(dir)?;
         lock.lock()?;
         let cert_path = dir.join("ca.crt");
         let key_path = dir.join("ca.key");
-        let common = format!("{product} Development CA");
+        let common = if zone == "local" {
+            format!("{product} LAN Development CA")
+        } else {
+            format!("{product} Development CA")
+        };
         if !cert_path.try_exists()? && !key_path.try_exists()? {
             let mut params = CertificateParams::default();
             let mut dn = DistinguishedName::new();
@@ -45,7 +58,7 @@ impl Authority {
                 KeyUsagePurpose::DigitalSignature,
             ];
             params.name_constraints = Some(NameConstraints {
-                permitted_subtrees: vec![GeneralSubtree::DnsName("test".into())],
+                permitted_subtrees: vec![GeneralSubtree::DnsName(zone.into())],
                 excluded_subtrees: vec![],
             });
             let now = OffsetDateTime::now_utc();
@@ -100,18 +113,19 @@ impl Authority {
             "CA belongs to another product"
         );
         let issuer = Issuer::from_ca_cert_pem(&cert, key)?;
-        Ok(Self { cert, issuer })
+        Ok(Self { cert, issuer, zone })
     }
 
     pub fn certificate_pem(&self) -> &str {
         &self.cert
     }
 
-    /// Issue a single exact-name TLS identity under .test.
+    /// Issue a single exact-name TLS identity in this CA's zone.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         crate::validate_name(
-            host.strip_suffix(".test")
-                .context("expected a .test host")?,
+            host.strip_suffix(self.zone)
+                .and_then(|s| s.strip_suffix('.'))
+                .context("host outside this CA's zone")?,
         )?;
         let mut params = CertificateParams::new(vec![host.into()])?;
         params.distinguished_name = DistinguishedName::new();

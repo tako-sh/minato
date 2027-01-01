@@ -14,6 +14,7 @@ type Listing = BTreeMap<String, u16>;
 enum Request {
     List,
     Add(String, u16),
+    Share(String, u16),
     Remove(String),
 }
 type Reply = Result<Listing, String>;
@@ -50,6 +51,11 @@ impl Client {
         self.send(Request::Add(name.into(), port)).await?;
         Ok(())
     }
+    /// Register a new route locally and on the gateway's selected LAN interface.
+    pub async fn share(&self, name: &str, port: u16) -> Result<()> {
+        self.send(Request::Share(name.into(), port)).await?;
+        Ok(())
+    }
     pub async fn remove(&self, name: &str) -> Result<()> {
         self.send(Request::Remove(name.into())).await?;
         Ok(())
@@ -62,7 +68,8 @@ async fn handle(stream: &mut UnixStream, routes: &Routes) -> Result<Listing> {
     ensure!(data.len() <= 4096, "request too large");
     match serde_json::from_slice(&data)? {
         Request::List => return Ok(routes.list()),
-        Request::Add(name, port) => routes.add(&name, port)?,
+        Request::Add(name, port) => routes.add(&name, port, false)?,
+        Request::Share(name, port) => routes.add(&name, port, true)?,
         Request::Remove(name) => routes.remove(&name)?,
     }
     Ok(Listing::new())

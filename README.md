@@ -1,23 +1,20 @@
 # Minato
 
-Local domains and optional trusted HTTPS for Linux and macOS.
-
-```sh
-cargo install --path .
-minato serve
-```
-
-In another terminal, run `minato add api.shop 3000` and open **http://api.shop.localhost:8080**. Use `minato ls` and `minato rm api.shop` to manage routes. Routes live until the gateway stops.
-
-For **https://api.shop.test**, stop the gateway, review `minato setup --dry-run`, run `minato setup`, then restart and add your routes. Setup uses sudo to configure .test DNS, trust a local CA and forward ports 80/443. Use `minato setup --remove` to undo it. See [platform requirements](SETUP.md).
-
-## Embed in Rust
+A Rust library for local development domains, HTTPS and mDNS on Linux and macOS.
 
 ```rust
-let client = minato::Client::new("/path/to/control.sock");
-client.add("api.shop", 3000).await?;
+use minato::{Config, Gateway};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
+    let gateway = Gateway::bind(Config::new("myapp", ".myapp")).await?;
+    gateway.add("api.shop", 3000)?;
+    gateway.serve().await
+}
 ```
 
-Use `Gateway` in your own process, or [build a branded binary](examples/example-dev-proxy.rs). Disable default features for library-only use.
+Open **http://api.shop.localhost:8080**. No system setup is required.
+
+See [the setup guide](SETUP.md) for trusted `.test` domains, sharing `.local` services over Wi-Fi and certificate QR codes.
 
 Run `mise install` and `mise run ci` to develop. [MIT](LICENSE).

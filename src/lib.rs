@@ -1,4 +1,4 @@
-//! A loopback gateway for local development. See [Gateway] and [Client].
+//! Local development domains and optional LAN sharing. See [Gateway], [Client] and [Lan].
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -6,17 +6,20 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak},
 };
 use tokio::net::{TcpListener, UdpSocket, UnixListener};
 use tokio_rustls::rustls::ServerConfig;
+
 pub mod ca;
 mod control;
 pub mod dns;
+mod lan;
 mod proxy;
+pub mod setup;
+
 pub use control::Client;
-#[cfg(feature = "cli")]
-pub mod cli;
+pub use lan::{Certificate, Lan};
 
 fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -57,8 +60,10 @@ pub struct Config {
     pub product: String,
     pub directory: PathBuf,
     pub http_port: u16,
-    /// None means .localhost only. Enabling TLS also enables .test DNS.
+    /// Optional loopback .test HTTPS and DNS listeners, independent of LAN mode.
     pub https: Option<Https>,
+    /// Enables separate .local listeners for explicitly shared routes.
+    pub lan: Option<Lan>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +82,7 @@ impl Config {
             directory: directory.into(),
             http_port: 8080,
             https: None,
+            lan: None,
         }
     }
     pub fn socket(&self) -> PathBuf {
@@ -87,18 +93,20 @@ impl Config {
 struct Route {
     target: u16,
     tls: Option<Arc<ServerConfig>>,
+    shared: Option<lan::Advertisement>,
 }
 
 #[derive(Clone)]
 struct Routes {
     ca: Option<Arc<ca::Authority>>,
+    lan: Weak<lan::Publisher>,
     redirect: Option<u16>,
     listeners: Vec<u16>,
     map: Arc<RwLock<BTreeMap<String, Route>>>,
 }
 
 impl Routes {
-    fn add(&self, name: &str, port: u16) -> Result<()> {
+    fn add(&self, name: &str, port: u16, share: bool) -> Result<()> {
         validate_name(name)?;
         ensure!(
             port != 0 && !self.listeners.contains(&port),
@@ -112,16 +120,38 @@ impl Routes {
             .as_ref()
             .map(|ca| ca.server_config(&format!("{name}.test")))
             .transpose()?;
-        map.insert(name, Route { target: port, tls });
+        let shared = if share {
+            Some(
+                self.lan
+                    .upgrade()
+                    .context("LAN sharing is disabled")?
+                    .register(&name)?,
+            )
+        } else {
+            None
+        };
+        map.insert(
+            name,
+            Route {
+                target: port,
+                tls,
+                shared,
+            },
+        );
         Ok(())
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        self.map
-            .write()
-            .unwrap()
-            .remove(&name.to_ascii_lowercase())
-            .context("unknown route")?;
+        let name = name.to_ascii_lowercase();
+        let mut map = self.map.write().unwrap();
+        let route = map.get(&name).context("unknown route")?;
+        if let Some(ad) = &route.shared {
+            self.lan
+                .upgrade()
+                .context("LAN sharing is disabled")?
+                .unregister(ad)?;
+        }
+        map.remove(&name);
         Ok(())
     }
 
@@ -140,6 +170,7 @@ pub struct Gateway {
     http: TcpListener,
     secure: Option<(TcpListener, UdpSocket, Ipv4Addr)>,
     control: UnixListener,
+    lan: Option<(lan::Listeners, Arc<lan::Publisher>)>,
     routes: Routes,
     _lock: fs::File,
     socket: PathBuf,
@@ -171,6 +202,13 @@ impl Gateway {
         } else {
             None
         };
+        let lan = if let Some(settings) = &config.lan {
+            let (listeners, publisher) =
+                lan::Publisher::bind(settings, &config.directory, &config.product).await?;
+            Some((listeners, Arc::new(publisher)))
+        } else {
+            None
+        };
         let socket = config.socket();
         if let Ok(meta) = socket.symlink_metadata() {
             use std::os::unix::fs::FileTypeExt;
@@ -182,16 +220,26 @@ impl Gateway {
         if let Some((tls, _, _)) = &secure {
             listeners.push(tls.local_addr()?.port());
         }
+        if let Some((_, publisher)) = &lan
+            && publisher.https.ip().is_loopback()
+        {
+            listeners.extend([publisher.https.port(), publisher.certificate.address.port()]);
+        }
         Ok(Self {
             http,
             secure,
             control,
             routes: Routes {
                 listeners,
+                lan: lan
+                    .as_ref()
+                    .map(|(_, p)| Arc::downgrade(p))
+                    .unwrap_or_default(),
                 map: Default::default(),
                 ca,
                 redirect,
             },
+            lan,
             _lock: lock,
             socket,
         })
@@ -207,27 +255,52 @@ impl Gateway {
         self.secure.as_ref()?.1.local_addr().ok()
     }
 
-    /// Register a short or dotted name, e.g. "api.shop", in this process.
+    /// Public LAN certificate download and QR codes, if sharing is enabled.
+    pub fn certificate(&self) -> Option<&Certificate> {
+        Some(&self.lan.as_ref()?.1.certificate)
+    }
+
+    pub fn lan_https_addr(&self) -> Option<SocketAddr> {
+        Some(self.lan.as_ref()?.1.https)
+    }
+
+    /// Register a short or dotted name, e.g. "api.shop", for local use only.
     pub fn add(&self, name: &str, port: u16) -> Result<()> {
-        self.routes.add(name, port)
+        self.routes.add(name, port, false)
+    }
+
+    /// Register locally and advertise NAME.local over mDNS. Requires [Config::lan].
+    pub fn share(&self, name: &str, port: u16) -> Result<()> {
+        self.routes.add(name, port, true)
     }
     pub fn remove(&self, name: &str) -> Result<()> {
         self.routes.remove(name)
     }
 
     pub async fn serve(self) -> Result<()> {
+        use proxy::Endpoint;
+        let lan = async {
+            let Some((listeners, _)) = &self.lan else {
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                result=proxy::listen(&listeners.http,&self.routes,Endpoint::LanHttp)=>result,
+                result=proxy::listen(&listeners.https,&self.routes,Endpoint::LanHttps)=>result,
+            }
+        };
         let https = async {
             let Some((listener, dns, ip)) = &self.secure else {
                 return std::future::pending().await;
             };
             tokio::select! {
-                result=proxy::listen(listener,&self.routes,true)=>result,
+                result=proxy::listen(listener,&self.routes,Endpoint::Https)=>result,
                 result=dns::run(dns,*ip)=>result
             }
         };
         tokio::select! {
-            result=proxy::listen(&self.http,&self.routes,false)=>result?,
+            result=proxy::listen(&self.http,&self.routes,Endpoint::Http)=>result?,
             result=https=>result?,
+            result=lan=>result?,
             result=control::run(&self.control,&self.routes)=>result?,
         }
         Ok(())

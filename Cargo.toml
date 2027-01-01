@@ -2,36 +2,25 @@
 name = "minato"
 version = "0.1.0"
 edition = "2024"
-description = "Loopback domains and opt-in trusted HTTPS for local development"
+description = "Local development domains, HTTPS and opt-in mDNS sharing"
 license = "MIT"
 repository = "https://github.com/tako-sh/minato"
 
-[features]
-default = ["cli"]
-cli = ["dep:clap"]
-
-[[bin]]
-name = "minato"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[[example]]
-name = "example-dev-proxy"
-required-features = ["cli"]
-
 [dependencies]
 anyhow = "1"
-clap = { version = "4.6", features = ["derive"], optional = true }
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+mdns-sd = { version = "0.23", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 time = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread","net","io-util","macros","signal","sync","time"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 x509-parser = "0.18"
 
