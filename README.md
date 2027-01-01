@@ -13,8 +13,8 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Open **http://api.shop.localhost:8080**. No system setup is required.
+Open **http://api.shop.localhost:8080**. For trusted `.test` domains, see `setup::Action` and `Config::with_test_domains`.
 
-See [the setup guide](SETUP.md) for trusted `.test` domains, sharing `.local` services over Wi-Fi and certificate QR codes.
+For `.local` over mDNS, set `config.lan = Some(Lan::new(ip))` and call `gateway.share` for each service you want to expose. `gateway.certificate()` provides the download QR code and SHA-256 fingerprint. Verify the fingerprint before trusting the CA.
 
 Run `mise install` and `mise run ci` to develop. [MIT](LICENSE).
