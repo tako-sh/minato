@@ -62,7 +62,7 @@ impl Certificate {
 
     /// Compact Unicode QR code for a light terminal background.
     pub fn qr_code(&self) -> Result<String> {
-        Ok(QrCode::new(self.url())?.render::<Dense1x2>().build())
+        certificate_qr(&self.url())
     }
 
     /// A self-contained black-on-white QR code for graphical interfaces.
@@ -71,16 +71,20 @@ impl Certificate {
     }
 }
 
+/// Render an existing certificate download URL as a compact terminal QR code.
+pub fn certificate_qr(url: &str) -> Result<String> {
+    Ok(QrCode::new(url)?.render::<Dense1x2>().build())
+}
+
 pub(crate) struct Listeners {
     pub http: TcpListener,
     pub https: TcpListener,
 }
 
 pub(crate) struct Publisher {
-    daemon: ServiceDaemon,
+    pub mdns: Mdns,
     ca: Authority,
     pub certificate: Certificate,
-    pub https: SocketAddr,
 }
 
 impl Publisher {
@@ -98,20 +102,54 @@ impl Publisher {
             der: CertificateDer::from_pem_slice(ca.certificate_pem().as_bytes())?.to_vec(),
         };
         let publisher = Self {
-            daemon: ServiceDaemon::new()?,
+            mdns: Mdns::new(ip, https.local_addr()?.port())?,
             ca,
             certificate,
-            https: https.local_addr()?,
         };
-        publisher.daemon.disable_interface(IfKind::All)?;
-        publisher.daemon.enable_interface(IfKind::Addr(ip.into()))?;
         Ok((Listeners { http, https }, publisher))
     }
 
     pub fn register(&self, name: &str) -> Result<Advertisement> {
+        let tls = self.ca.server_config(&format!("{name}.local"))?;
+        self.mdns.publish(name)?;
+        Ok(Advertisement {
+            tls,
+            tasks: Default::default(),
+        })
+    }
+}
+
+/// Advertise an existing HTTPS server on one IPv4 interface. Dropping this
+/// publisher withdraws its names. It does not open any HTTP or TLS listeners.
+pub struct Mdns {
+    daemon: ServiceDaemon,
+    pub(crate) https: SocketAddr,
+}
+
+impl Mdns {
+    pub fn new(address: Ipv4Addr, port: u16) -> Result<Self> {
+        ensure!(
+            !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+                && port != 0,
+            "expected an interface address and nonzero HTTPS port"
+        );
+        let publisher = Self {
+            daemon: ServiceDaemon::new()?,
+            https: (address, port).into(),
+        };
+        publisher.daemon.disable_interface(IfKind::All)?;
+        publisher
+            .daemon
+            .enable_interface(IfKind::Addr(address.into()))?;
+        Ok(publisher)
+    }
+
+    fn service(&self, name: &str) -> Result<ServiceInfo> {
+        crate::validate_name(name)?;
         ensure!(name.len() <= 63, "mDNS service instance exceeds 63 bytes");
         let host = format!("{name}.local");
-        let tls = self.ca.server_config(&host)?;
         let mut info = ServiceInfo::new(
             "_https._tcp.local.",
             name,
@@ -121,22 +159,23 @@ impl Publisher {
             None,
         )?;
         info.set_interfaces(vec![IfKind::Addr(self.https.ip())]);
-        let fullname = info.get_fullname().to_owned();
-        self.daemon.register(info)?;
-        Ok(Advertisement {
-            fullname,
-            tls,
-            tasks: Default::default(),
-        })
+        Ok(info)
     }
 
-    pub fn unregister(&self, advertisement: &Advertisement) -> Result<()> {
-        self.daemon.unregister(&advertisement.fullname)?;
+    /// Advertise a bare name such as `api.shop` as `api.shop.local`.
+    pub fn publish(&self, name: &str) -> Result<()> {
+        self.daemon.register(self.service(name)?)?;
+        Ok(())
+    }
+
+    /// Withdraw a previously advertised bare name.
+    pub fn unpublish(&self, name: &str) -> Result<()> {
+        self.daemon.unregister(self.service(name)?.get_fullname())?;
         Ok(())
     }
 }
 
-impl Drop for Publisher {
+impl Drop for Mdns {
     fn drop(&mut self) {
         // The daemon sends goodbye packets for all remaining services.
         let _ = self.daemon.shutdown();
@@ -144,7 +183,25 @@ impl Drop for Publisher {
 }
 
 pub(crate) struct Advertisement {
-    fullname: String,
     pub tls: Arc<ServerConfig>,
     pub tasks: Arc<crate::Workers>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_https_server_can_advertise_dotted_names_without_a_gateway() -> Result<()> {
+        assert!(Mdns::new(Ipv4Addr::UNSPECIFIED, 443).is_err());
+        let mdns = Mdns::new(Ipv4Addr::LOCALHOST, 443)?;
+        assert!(mdns.publish("*.shop").is_err());
+        let service = mdns.service("api.shop")?;
+        assert_eq!(service.get_hostname(), "api.shop.local.");
+        assert_eq!(service.get_port(), 443);
+        mdns.publish("api.shop")?;
+        mdns.unpublish("api.shop")?;
+        assert!(certificate_qr("http://127.0.0.1/ca.pem")?.lines().count() > 10);
+        Ok(())
+    }
 }

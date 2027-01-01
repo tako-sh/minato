@@ -23,7 +23,8 @@ mod proxy;
 pub mod setup;
 
 pub use control::Client;
-pub use lan::{Certificate, Lan};
+pub use dns::serve_test_dns;
+pub use lan::{Certificate, Lan, Mdns, certificate_qr};
 
 fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -199,8 +200,10 @@ impl Routes {
         let name = name.to_ascii_lowercase();
         let mut map = state.map.write().unwrap();
         let route = map.get_mut(&name).context("unknown route")?;
-        if let (Some(lan), Some(ad)) = (&state.lan, &route.shared) {
-            lan.unregister(ad)?;
+        if let Some(lan) = &state.lan
+            && route.shared.is_some()
+        {
+            lan.mdns.unpublish(&name)?;
             route.shared = None;
         }
         if remove {
@@ -286,9 +289,12 @@ impl Gateway {
             listeners.push(tls.local_addr()?.port());
         }
         if let Some(publisher) = &publisher
-            && publisher.https.ip().is_loopback()
+            && publisher.mdns.https.ip().is_loopback()
         {
-            listeners.extend([publisher.https.port(), publisher.certificate.address.port()]);
+            listeners.extend([
+                publisher.mdns.https.port(),
+                publisher.certificate.address.port(),
+            ]);
         }
         let control = config
             .control_socket
@@ -327,7 +333,7 @@ impl Gateway {
     }
 
     pub fn lan_https_addr(&self) -> Option<SocketAddr> {
-        Some(self.state.lan.as_ref()?.https)
+        Some(self.state.lan.as_ref()?.mdns.https)
     }
 
     /// Keep this handle to update routes after moving the gateway into [Self::serve].
@@ -357,7 +363,7 @@ impl Gateway {
             };
             tokio::select! {
                 result=proxy::listen(listener,&routes,Endpoint::Https)=>result,
-                result=dns::run(dns,*ip)=>result
+                result=serve_test_dns(dns,*ip)=>result
             }
         };
         tokio::select! {

@@ -95,7 +95,15 @@ fn build_dns_response(packet: &[u8], loopback_ip: Ipv4Addr) -> Option<Vec<u8>> {
     response.to_vec().ok()
 }
 
-pub(crate) async fn run(socket: &UdpSocket, ip: Ipv4Addr) -> std::io::Result<()> {
+/// Answer .test queries on a caller-owned loopback socket for an existing proxy.
+/// Drop the future to stop serving. Other zones are refused.
+pub async fn serve_test_dns(socket: &UdpSocket, ip: Ipv4Addr) -> std::io::Result<()> {
+    if !socket.local_addr()?.ip().is_loopback() || !ip.is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected loopback DNS and proxy addresses",
+        ));
+    }
     let mut buf = [0; 4096];
     loop {
         let (size, peer) = socket.recv_from(&mut buf).await?;
@@ -110,6 +118,15 @@ pub(crate) async fn run(socket: &UdpSocket, ip: Ipv4Addr) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn existing_proxies_must_keep_test_domains_on_loopback() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let err = serve_test_dns(&socket, Ipv4Addr::new(192, 168, 1, 2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     const DNS_CLASS_IN: u16 = 1;
     const DNS_TYPE_A: u16 = 1;
     const DNS_TYPE_AAAA: u16 = 28;

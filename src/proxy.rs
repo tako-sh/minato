@@ -178,7 +178,11 @@ async fn route(
                     )
                     .unwrap();
             }
-            (host.strip_suffix(".local"), Some(lan.https.port()), true)
+            (
+                host.strip_suffix(".local"),
+                Some(lan.mdns.https.port()),
+                true,
+            )
         }
         Endpoint::Http if host.ends_with(".localhost") => {
             (host.strip_suffix(".localhost"), None, false)
